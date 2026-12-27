@@ -4,7 +4,7 @@ import { normalizeGreenhouse } from "../src/ats/greenhouse.js";
 import { normalizeAshby } from "../src/ats/ashby.js";
 import { normalizeLever } from "../src/ats/lever.js";
 import { normalizeWorkday, parsePostedOn } from "../src/ats/workday.js";
-import { Corpus } from "../src/store/corpus.js";
+import { Corpus, ScrapeSanityError, isSuspiciousScrape } from "../src/store/corpus.js";
 import type { AtsPosting, Target } from "../src/ats/types.js";
 
 // ---------------------------------------------------------------------------
@@ -226,5 +226,54 @@ describe("Corpus ingest + velocity", () => {
     expect(stats.snapshots).toBe(1);
     expect(stats.last_ingest_at).toBe(now.toISOString());
     corpus.close();
+  });
+});
+
+describe("Corpus scrape sanity guard", () => {
+  const many = (n: number, prefix = "r"): AtsPosting[] =>
+    Array.from({ length: n }, (_, i) => posting(`${prefix}${i}`));
+
+  it("refuses an empty scrape when roles were open, leaving prior state untouched", () => {
+    const corpus = new Corpus(":memory:");
+    const day0 = new Date("2026-06-01T00:00:00Z");
+    const day1 = new Date("2026-06-02T00:00:00Z");
+    corpus.ingestCompany(TARGET, [posting("1"), posting("2")], day0);
+
+    expect(() => corpus.ingestCompany(TARGET, [], day1)).toThrow(ScrapeSanityError);
+
+    const v = corpus.velocity("Acme", 7, day1);
+    expect(v.total_open_roles).toBe(2);
+    expect(v.roles_closed_last_30d).toBe(0);
+    expect(v.snapshots).toBe(1); // no snapshot recorded for the rejected scrape
+    corpus.close();
+  });
+
+  it("refuses a partial scrape that drops below half of a sizeable board", () => {
+    const corpus = new Corpus(":memory:");
+    corpus.ingestCompany(TARGET, many(40), new Date("2026-06-01T00:00:00Z"));
+    expect(() =>
+      corpus.ingestCompany(TARGET, many(12), new Date("2026-06-02T00:00:00Z"))
+    ).toThrow(ScrapeSanityError);
+    expect(corpus.velocity("Acme", 7, new Date("2026-06-02T00:00:00Z")).total_open_roles).toBe(40);
+    corpus.close();
+  });
+
+  it("allows normal churn and an explicit forced mass close", () => {
+    const corpus = new Corpus(":memory:");
+    corpus.ingestCompany(TARGET, many(40), new Date("2026-06-01T00:00:00Z"));
+    const churn = corpus.ingestCompany(TARGET, many(30), new Date("2026-06-02T00:00:00Z"));
+    expect(churn.closed).toBe(10);
+
+    const forced = corpus.ingestCompany(TARGET, [], new Date("2026-06-03T00:00:00Z"), { force: true });
+    expect(forced.closed).toBe(30);
+    corpus.close();
+  });
+
+  it("classifies scrape sizes", () => {
+    expect(isSuspiciousScrape(0, 0)).toBe(false); // first ingest of an empty board
+    expect(isSuspiciousScrape(3, 0)).toBe(true);
+    expect(isSuspiciousScrape(5, 1)).toBe(false); // small board, ratio not meaningful
+    expect(isSuspiciousScrape(100, 49)).toBe(true);
+    expect(isSuspiciousScrape(100, 50)).toBe(false);
   });
 });

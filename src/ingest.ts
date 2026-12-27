@@ -1,6 +1,6 @@
 import { fetchCompanyPostings } from "./ats/index.js";
 import { TARGETS } from "./targets.js";
-import { Corpus, DEFAULT_CORPUS_PATH } from "./store/corpus.js";
+import { Corpus, DEFAULT_CORPUS_PATH, ScrapeSanityError } from "./store/corpus.js";
 
 /**
  * Ingest entrypoint — the cron that grows the corpus.
@@ -45,7 +45,36 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+/**
+ * In-process re-entrancy lock. A run can outlast INGEST_INTERVAL_HOURS (slow
+ * Workday boards, retries), and overlapping runs would double-fetch every board
+ * and race each other's diffs. Cross-process safety (server + external cron on
+ * the same file) comes from BEGIN IMMEDIATE + busy_timeout in Corpus.
+ */
+let ingestInFlight = false;
+
+export class IngestInProgressError extends Error {
+  constructor() {
+    super("An ingest run is already in progress in this process.");
+    this.name = "IngestInProgressError";
+  }
+}
+
+export function isIngestRunning(): boolean {
+  return ingestInFlight;
+}
+
 export async function runIngest(opts: { concurrency?: number; corpusPath?: string } = {}): Promise<RunSummary> {
+  if (ingestInFlight) throw new IngestInProgressError();
+  ingestInFlight = true;
+  try {
+    return await runIngestUnlocked(opts);
+  } finally {
+    ingestInFlight = false;
+  }
+}
+
+async function runIngestUnlocked(opts: { concurrency?: number; corpusPath?: string }): Promise<RunSummary> {
   const started = Date.now();
   const concurrency = opts.concurrency ?? 6;
   const corpus = new Corpus(opts.corpusPath ?? DEFAULT_CORPUS_PATH);
@@ -75,12 +104,20 @@ export async function runIngest(opts: { concurrency?: number; corpusPath?: strin
     } catch (err: unknown) {
       failed++;
       const message = err instanceof Error ? err.message : String(err);
-      log("ingest_company_failed", { company: target.company, provider: target.provider, error: message });
+      log(err instanceof ScrapeSanityError ? "ingest_company_suspicious_scrape" : "ingest_company_failed", {
+        company: target.company,
+        provider: target.provider,
+        error: message,
+      });
     }
   });
 
-  const stats = corpus.stats();
-  corpus.close();
+  let stats;
+  try {
+    stats = corpus.stats();
+  } finally {
+    corpus.close();
+  }
 
   const summary: RunSummary = {
     companies: TARGETS.length,

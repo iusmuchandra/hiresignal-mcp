@@ -29,6 +29,90 @@ export const DEFAULT_CORPUS_PATH =
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Scrape sanity guard. An ATS outage, a rate-limit page parsed as "zero jobs",
+ * or a truncated pagination run would otherwise mark a company's whole board
+ * closed (is_open = 0) and poison the closure/velocity history. We refuse to
+ * apply a scrape that:
+ *   - returns 0 postings when the company previously had open roles, or
+ *   - drops below MIN_RETAINED_RATIO of prior open roles, once the board is
+ *     big enough (>= MASS_CLOSE_MIN_PRIOR) for a ratio to be meaningful.
+ * Callers that know a mass close is real can pass { force: true }.
+ *
+ * Thresholds are configurable via SCRAPE_MIN_PRIOR and SCRAPE_MIN_RETAINED_RATIO,
+ * resolved once when this module loads.
+ */
+export const DEFAULT_SCRAPE_MIN_PRIOR = 10;
+export const DEFAULT_SCRAPE_MIN_RETAINED_RATIO = 0.5;
+
+export interface ScrapeGuardConfig {
+  minPrior: number;
+  minRetainedRatio: number;
+  warnings: string[];
+}
+
+/** Parse an env value as a finite positive number: undefined if unset/blank, null if invalid. */
+function parsePositive(raw: string | undefined): number | undefined | null {
+  if (raw === undefined || raw.trim() === "") return undefined; // unset → default, no warning
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null; // null → invalid
+}
+
+/** Resolve guard thresholds from the environment. Pure; exported for tests. */
+export function resolveScrapeGuardConfig(env: NodeJS.ProcessEnv = process.env): ScrapeGuardConfig {
+  const warnings: string[] = [];
+
+  let minPrior = DEFAULT_SCRAPE_MIN_PRIOR;
+  const prior = parsePositive(env.SCRAPE_MIN_PRIOR);
+  if (prior === null) {
+    warnings.push(
+      `SCRAPE_MIN_PRIOR="${env.SCRAPE_MIN_PRIOR}" is not a finite positive number; using default ${DEFAULT_SCRAPE_MIN_PRIOR}.`
+    );
+  } else if (prior !== undefined) {
+    minPrior = prior;
+  }
+
+  let minRetainedRatio = DEFAULT_SCRAPE_MIN_RETAINED_RATIO;
+  const ratio = parsePositive(env.SCRAPE_MIN_RETAINED_RATIO);
+  // A ratio above 1 would reject every scrape that doesn't grow the board.
+  if (ratio === null || (ratio !== undefined && ratio > 1)) {
+    warnings.push(
+      `SCRAPE_MIN_RETAINED_RATIO="${env.SCRAPE_MIN_RETAINED_RATIO}" must be a number in (0, 1]; ` +
+        `using default ${DEFAULT_SCRAPE_MIN_RETAINED_RATIO}.`
+    );
+  } else if (ratio !== undefined) {
+    minRetainedRatio = ratio;
+  }
+
+  return { minPrior, minRetainedRatio, warnings };
+}
+
+const SCRAPE_GUARD = resolveScrapeGuardConfig();
+// Warn once, at module load (i.e. server/ingest startup).
+for (const w of SCRAPE_GUARD.warnings) process.stderr.write(`WARNING: ${w}\n`);
+
+export const MASS_CLOSE_MIN_PRIOR = SCRAPE_GUARD.minPrior;
+export const MIN_RETAINED_RATIO = SCRAPE_GUARD.minRetainedRatio;
+
+export class ScrapeSanityError extends Error {
+  constructor(
+    public readonly company: string,
+    public readonly previousOpen: number,
+    public readonly currentCount: number
+  ) {
+    super(
+      `Refusing to apply suspicious scrape for ${company}: ${currentCount} postings vs ` +
+        `${previousOpen} previously open. Treating as a partial/failed scrape; no roles were closed.`
+    );
+    this.name = "ScrapeSanityError";
+  }
+}
+
+export interface IngestOptions {
+  /** Bypass the scrape sanity guard (e.g. a confirmed hiring freeze). */
+  force?: boolean;
+}
+
 export interface IngestResult {
   company: string;
   open: number;
@@ -126,24 +210,14 @@ export class Corpus {
    * Record one company's current postings, diffing against prior state.
    * Idempotent within a snapshot timestamp.
    */
-  ingestCompany(target: Target, postings: AtsPosting[], now: Date = new Date()): IngestResult {
+  ingestCompany(
+    target: Target,
+    postings: AtsPosting[],
+    now: Date = new Date(),
+    opts: IngestOptions = {}
+  ): IngestResult {
     const nowIso = now.toISOString();
     const company = target.company;
-
-    const knownIds = new Set(
-      (
-        this.db
-          .prepare("SELECT external_id FROM postings WHERE company = ?")
-          .all(company) as Array<{ external_id: string }>
-      ).map((r) => r.external_id)
-    );
-    const openBeforeIds = new Set(
-      (
-        this.db
-          .prepare("SELECT external_id FROM postings WHERE company = ? AND is_open = 1")
-          .all(company) as Array<{ external_id: string }>
-      ).map((r) => r.external_id)
-    );
     const currentIds = new Set(postings.map((p) => p.externalId));
 
     const upsert = this.db.prepare(`
@@ -161,8 +235,34 @@ export class Corpus {
         is_open    = 1
     `);
 
-    this.db.exec("BEGIN");
+    // BEGIN IMMEDIATE takes the write lock up front, so a concurrent ingest (the
+    // in-server scheduler and an external `npm run ingest` cron sharing one DB file)
+    // can't read prior state, then deadlock or lose a diff when upgrading to write.
+    // busy_timeout makes the other writer wait rather than fail.
+    this.db.exec("BEGIN IMMEDIATE");
+    let knownIds: Set<string>;
+    let openBeforeIds: Set<string>;
     try {
+      // Read prior state inside the write transaction so the diff is consistent.
+      knownIds = new Set(
+        (
+          this.db
+            .prepare("SELECT external_id FROM postings WHERE company = ?")
+            .all(company) as Array<{ external_id: string }>
+        ).map((r) => r.external_id)
+      );
+      openBeforeIds = new Set(
+        (
+          this.db
+            .prepare("SELECT external_id FROM postings WHERE company = ? AND is_open = 1")
+            .all(company) as Array<{ external_id: string }>
+        ).map((r) => r.external_id)
+      );
+
+      if (!opts.force && isSuspiciousScrape(openBeforeIds.size, currentIds.size)) {
+        throw new ScrapeSanityError(company, openBeforeIds.size, currentIds.size);
+      }
+
       // Tentatively close everything for this company; re-opened below by upsert.
       this.db.prepare("UPDATE postings SET is_open = 0 WHERE company = ?").run(company);
 
@@ -358,6 +458,18 @@ export class Corpus {
     }
     this.db.close();
   }
+}
+
+/** True when a scrape looks empty/partial relative to what we last saw open. */
+export function isSuspiciousScrape(
+  previousOpen: number,
+  currentCount: number,
+  config: Pick<ScrapeGuardConfig, "minPrior" | "minRetainedRatio"> = SCRAPE_GUARD
+): boolean {
+  if (previousOpen === 0) return false; // first ingest or already-empty board
+  if (currentCount === 0) return true; // whole board vanished — almost always a failed fetch
+  if (previousOpen < config.minPrior) return false; // too small for a ratio to mean much
+  return currentCount < previousOpen * config.minRetainedRatio;
 }
 
 function emptyVelocity(): CorpusVelocity {

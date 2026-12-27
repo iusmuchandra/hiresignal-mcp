@@ -27,7 +27,7 @@ import {
   type AuthConfig,
 } from "./auth.js";
 
-import { runIngest } from "./ingest.js";
+import { runIngest, isIngestRunning, IngestInProgressError } from "./ingest.js";
 import { VERSION, SERVER_NAME } from "./version.js";
 
 interface ToolDefinition {
@@ -139,6 +139,25 @@ function sendAuthError(res: Response): void {
   res.status(401).json(err.toSerialized());
 }
 
+function logRequestError(event: string, err: unknown, extra: Record<string, unknown> = {}): void {
+  const message = err instanceof Error ? err.message : String(err);
+  process.stderr.write(
+    JSON.stringify({ ts: new Date().toISOString(), event, error: message, ...extra }) + "\n"
+  );
+}
+
+/**
+ * Best-effort error response. If the SSE stream (or the SDK) already wrote
+ * headers we can't send JSON, so just end the response.
+ */
+function failResponse(res: Response, message: string): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  res.status(500).json({ error: message, code: "INTERNAL" });
+}
+
 function tryAuthenticate(req: Request, res: Response, authConfig: AuthConfig): string | null {
   const apiKey = extractApiKey(req);
   try {
@@ -182,7 +201,17 @@ async function main(): Promise<void> {
       void server.close().catch(() => undefined);
     });
 
-    await server.connect(transport);
+    // Express 4 does not catch rejected promises from async handlers; an uncaught
+    // rejection here would surface as an unhandledRejection (and crash on Node's
+    // default --unhandled-rejections=throw). Handle it locally instead.
+    try {
+      await server.connect(transport);
+    } catch (err: unknown) {
+      sessions.delete(sessionId);
+      logRequestError("sse_connect_failed", err, { session_id: sessionId });
+      void server.close().catch(() => undefined);
+      failResponse(res, "Failed to establish MCP session");
+    }
   });
 
   app.post("/messages", async (req: Request, res: Response) => {
@@ -201,7 +230,12 @@ async function main(): Promise<void> {
       sendAuthError(res);
       return;
     }
-    await session.transport.handlePostMessage(req, res);
+    try {
+      await session.transport.handlePostMessage(req, res);
+    } catch (err: unknown) {
+      logRequestError("post_message_failed", err, { session_id: sessionId });
+      failResponse(res, "Failed to handle message");
+    }
   });
 
   app.listen(port, () => {
@@ -231,7 +265,16 @@ function maybeScheduleIngest(): void {
   if (!Number.isFinite(hours) || hours <= 0) return;
 
   const tick = (): void => {
+    // Re-entrancy lock: a slow run must not overlap the next interval tick.
+    if (isIngestRunning()) {
+      process.stdout.write(
+        JSON.stringify({ ts: new Date().toISOString(), event: "ingest_skipped", reason: "previous_run_in_progress" }) +
+          "\n"
+      );
+      return;
+    }
     runIngest({ concurrency: 6 }).catch((err: unknown) => {
+      if (err instanceof IngestInProgressError) return; // lost a race with another caller; harmless
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`scheduled ingest failed: ${message}\n`);
     });
